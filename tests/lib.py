@@ -333,7 +333,9 @@ def run_flash_mla_sparse_fwd(p: TestParam, t: Testcase):
         topk_length=t.topk_length
     )
 
-def run_flash_mla_decode(p: TestParam, t: TestcaseForDecode, tile_scheduler_metadata, num_splits):
+def run_flash_mla_decode(
+    p: TestParam, t: TestcaseForDecode, tile_scheduler_metadata, num_splits, out=None
+):
     assert p.decode is not None
     return flash_mla.flash_mla_with_kvcache(
         t.q,
@@ -347,7 +349,8 @@ def run_flash_mla_decode(p: TestParam, t: TestcaseForDecode, tile_scheduler_meta
         t.extra_kv_scope.get_kvcache_for_flash_mla() if t.extra_kv_scope is not None else None,
         t.extra_kv_scope.indices_in_kvcache if t.extra_kv_scope is not None else None,
         t.kv_scope.topk_length,
-        t.extra_kv_scope.topk_length if t.extra_kv_scope is not None and t.extra_kv_scope.topk_length is not None else None
+        t.extra_kv_scope.topk_length if t.extra_kv_scope is not None and t.extra_kv_scope.topk_length is not None else None,
+        out=out,
     )
 
 

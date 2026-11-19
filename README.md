@@ -11,6 +11,18 @@ FlashMLA is DeepSeek's library of optimized attention kernels, powering the [Dee
 - Token-level sparse attention for the prefill stage
 - Token-level sparse attention for the decoding stage, with FP8 KV cache
 
+The `flashMLA-optimized` branch adds native 16-head sparse decode on SM90 for
+the DeepSeek-V4 FP8 cache format (584 bytes per token, head dimension 512).
+It computes `K @ Q.T` and `V.T @ P.T` with `m64n16` WGMMA, retaining the
+existing variable-length scheduler, KV loader and partial-output/combine
+protocol. It supports attention sinks, two KV caches and H16 views of padded
+H64 storage. The H16 softmax denominator accumulates per thread and is reduced
+once per query segment. P is packed into BF16 pairs and written with
+`stmatrix.x4.trans`; each KV tile still reduces the maximum and synchronizes
+shared P before WGMMA. Prefill and the existing H64/H128 decode paths retain their
+original head layouts. Correctness cases are in
+`tests/test_flash_mla_sparse_decoding.py` (`pytest -k 'h16 or regression'`).
+
 **Dense Attention Kernels**
 
 - Dense attention for the prefill stage

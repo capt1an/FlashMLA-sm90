@@ -91,6 +91,7 @@ ext_modules.append(
             "csrc/kernels/sm90/decode/dense/instantiations/bf16.cu",
 
             # sm90 sparse decode
+            "csrc/kernels/sm90/decode/sparse/instantiations/v4_persistent_h16.cu",
             "csrc/kernels/sm90/decode/sparse/instantiations/v4_persistent_h64.cu",
             "csrc/kernels/sm90/decode/sparse/instantiations/v4_persistent_h128.cu",
             "csrc/kernels/sm90/decode/sparse/instantiations/v32_persistent_h64.cu",

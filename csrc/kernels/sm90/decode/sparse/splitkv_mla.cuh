@@ -15,6 +15,7 @@
 #include "components/dequant.h"
 #include "components/helpers.h"
 #include "config.h"
+#include "swapped_mma.cuh"
 using namespace cute;
 
 namespace sm90::decode::sparse {
@@ -184,6 +185,9 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
     };
 
     if (warpgroup_idx == 0) {
+        if constexpr (NUM_HEADS == 16) {
+            swapped_consumer<true>(params, tma_params, plan, sched_meta, get_cur_req_info);
+        } else {
         cutlass::arch::warpgroup_reg_alloc<192>();
 
         TiledMMA tiled_mma_QK = TiledMMA_QK{};
@@ -363,7 +367,11 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             
             sync_all_threads_in_cluster();
         }
+        }
     } else if (warpgroup_idx == 1) {
+        if constexpr (NUM_HEADS == 16) {
+            swapped_consumer<false>(params, tma_params, plan, sched_meta, get_cur_req_info);
+        } else {
         cutlass::arch::warpgroup_reg_dealloc<160>();
 
         TiledMMA tiled_mma_PV = TiledMMA_PV_RemoteP{};
@@ -450,6 +458,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             }
 
             sync_all_threads_in_cluster();
+        }
         }
     } else {
         // Producer warpgroup

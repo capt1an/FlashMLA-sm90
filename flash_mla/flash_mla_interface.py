@@ -75,6 +75,8 @@ def flash_mla_with_kvcache(
     """
     Arguments:
         q: (batch_size, seq_len_q, num_heads_q, head_dim).
+           SM90 sparse decode supports 16 heads with the V4 FP8 cache format
+           and head_dim == 512, in addition to the existing 64/128-head paths.
         k_cache: (num_blocks, page_block_size, num_heads_k, head_dim).
                 Different modes (including fp8/bf16, and sparsity) has different KV cache layouts. See comments below for details.
                 The KV cache must be contiguously valid for sparse attention on sm100. Here "contiguously valid" means that every byte, from the very beginning of the KV cache, till the last byte in the KV cache, is valid memory address to visit (i.e. won't IMA). In other words, the KV cache could be a slice of a larger array, but cannot be a list of disjoint memory blocks.

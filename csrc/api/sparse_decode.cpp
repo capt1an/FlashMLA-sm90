@@ -20,6 +20,7 @@ static constexpr SparseAttnFwdMode get_decode_fwd_mode() {
 
 // Feature set of sparse decoding kernels
 enum class DecodeFeatures : int {
+    HEAD_16,
     HEAD_64,
     HEAD_128,
 
@@ -83,6 +84,29 @@ protected:
                 sm90::decode::sparse::run_flash_splitkv_mla_fp8_sparse_kernel<MODEL_TYPE, NUM_HEADS>(params);
             });
         });
+    }
+};
+
+class Decode_Sm90_Head16_Impl : public DecodeImplBase {
+    DECLARE_SUPPORTED_FEATURES(
+        DecodeFeatures::HEAD_16,
+        DecodeFeatures::HEAD_DIM_512,
+        DecodeFeatures::V4_KVCACHE_FORMAT,
+        DecodeFeatures::ATTN_SINK,
+        DecodeFeatures::TOPK_LENGTH,
+        DecodeFeatures::EXTRA_KVCACHE,
+        DecodeFeatures::EXTRA_TOPK_LENGTH
+    )
+
+public:
+    DecodeImplMeta get_meta(int h_q, int s_q) override {
+        return {std::max(Arch().num_sms / s_q, 1), 5, 64};
+    }
+
+protected:
+    void run_(const SparseAttnDecodeParams &params, const std::vector<FeatureT> &) override {
+        STD_TORCH_CHECK(params.enable_split_kv, "SM90 H16 decode requires split-KV scheduling");
+        sm90::decode::sparse::run_flash_splitkv_mla_fp8_sparse_kernel<ModelType::V4, 16>(params);
     }
 };
 
@@ -397,7 +421,9 @@ sparse_attn_decode_interface(
     }
     Tensor lse = torch::stable::new_empty(q, {b, s_q, h_q}, ScalarType::Float);
     std::vector<DecodeFeatures> features;
-    if (h_q == 64) {
+    if (h_q == 16) {
+        features.push_back(DecodeFeatures::HEAD_16);
+    } else if (h_q == 64) {
         features.push_back(DecodeFeatures::HEAD_64);
     } else if (h_q == 128) {
         features.push_back(DecodeFeatures::HEAD_128);
@@ -455,7 +481,8 @@ sparse_attn_decode_interface(
             STD_TORCH_CHECK(false, "Unsupported h_q: ", h_q);
         }
     } else if (arch.is_sm90a()) {
-        impl = new Decode_Sm90_Impl();
+        if (h_q == 16) impl = new Decode_Sm90_Head16_Impl();
+        else impl = new Decode_Sm90_Impl();
     } else {
         STD_TORCH_CHECK(false, "Unsupported architecture for sparse decode fwd");
     }

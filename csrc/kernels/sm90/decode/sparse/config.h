@@ -16,8 +16,9 @@ template<ModelType MODEL_TYPE, int NUM_HEADS>
 class KernelTemplate {
 public:
 
-static_assert(NUM_HEADS == 64 || NUM_HEADS == 128);
-static constexpr int NUM_M_BLOCKS = NUM_HEADS / 64;
+static_assert(NUM_HEADS == 16 || NUM_HEADS == 64 || NUM_HEADS == 128);
+static_assert(NUM_HEADS != 16 || MODEL_TYPE == ModelType::V4);
+static constexpr int NUM_M_BLOCKS = (NUM_HEADS + 63) / 64;
 static constexpr int CLUSTER_SIZE = NUM_M_BLOCKS;
 
 static constexpr int HEAD_DIM_K = MODEL_TYPE == ModelType::V32 ? 576 : 512;
@@ -29,7 +30,7 @@ static constexpr int QUANT_TILE_SIZE = MODEL_TYPE == ModelType::V32 ? 128 : 64;
 static constexpr int NUM_SCALES = MODEL_TYPE == ModelType::V32 ? 4 : 8;  // For DeepSeek-V4: 7 fp8_e4m3 + 1 padding
 
 static constexpr int NUM_THREADS = 128*3;
-static constexpr int BLOCK_M = 64;
+static constexpr int BLOCK_M = NUM_HEADS == 16 ? 16 : 64;
 static constexpr int TOPK_BLOCK_SIZE = 64;
 static constexpr int NUM_K_BUFS = 2;
 
@@ -88,7 +89,7 @@ using SmemLayoutS = decltype(tile_to_shape(
     Shape<Int<BLOCK_M>, Int<TOPK_BLOCK_SIZE>>{}
 ));
 
-struct SharedMemoryPlan {
+struct SharedMemoryPlanBase {
     array_aligned<bf16, cosize_v<SmemLayoutQ>> q;
     union {
         array_aligned<bf16, cosize_v<SmemLayoutK>> k[NUM_K_BUFS];
@@ -101,6 +102,13 @@ struct SharedMemoryPlan {
     float sM[BLOCK_M], sL[BLOCK_M], sScale[BLOCK_M], sOScale[BLOCK_M];
     transac_bar_t bar_q, bar_k_local_ready[NUM_K_BUFS], bar_k_remote_ready[NUM_K_BUFS], bar_k_avail[NUM_K_BUFS];
 };
+
+struct SwappedSharedMemoryPlan : SharedMemoryPlanBase {
+    float max_per_warp[4][16], sum_per_warp[4][16];
+};
+
+using SharedMemoryPlan = std::conditional_t<NUM_HEADS == 16,
+    SwappedSharedMemoryPlan, SharedMemoryPlanBase>;
 
 template<
     typename Shape_Q, typename TMA_Q
@@ -143,7 +151,10 @@ enum NamedBarriers : uint32_t {
 
 // Synchronize all threads within the cluster (which processes one q token)
 static __forceinline__ __device__ void sync_all_threads_in_cluster() {
-    if constexpr (CLUSTER_SIZE == 1) {
+    if constexpr (NUM_HEADS == 16) {
+        // The three warp groups reach this barrier from different branches.
+        NamedBarrier(NUM_THREADS, NamedBarriers::batch_loop_sync).arrive_and_wait_unaligned();
+    } else if constexpr (CLUSTER_SIZE == 1) {
         __syncthreads();
     } else {
         ku::barrier_cluster_arrive_relaxed();
@@ -271,6 +282,12 @@ static __forceinline__ __device__ void store_o(
 template<typename TMAParams>
 static __device__ __forceinline__ void
 devfunc(const SparseAttnDecodeParams &params, const TMAParams &tma_params);
+
+template<bool DO_QK, typename TMAParams, typename GetRequestInfo>
+static __device__ __forceinline__ void swapped_consumer(
+    const SparseAttnDecodeParams &params, const TMAParams &tma_params,
+    SharedMemoryPlan &plan, const DecodingSchedMeta &sched_meta,
+    GetRequestInfo get_request_info);
 
 static void run(const SparseAttnDecodeParams &params);
 

@@ -3,6 +3,7 @@ import dataclasses
 from typing import Tuple, List, Dict, Optional
 import copy
 
+import pytest
 import rich.console
 import rich.table
 
@@ -318,6 +319,143 @@ def test_flash_mla(p: TestParam) -> Result:
 
     performance_result.is_correct = is_correct
     return performance_result
+
+
+@pytest.mark.parametrize("sink", [False, True])
+@pytest.mark.parametrize("mode", ["fixed", "lengths", "empty"])
+@pytest.mark.parametrize(
+    "batch,topk,extra_topk,seq_q,page_size",
+    [
+        (1, 64, None, 1, 64),
+        (1, 2048, None, 1, 64),
+        (32, 128, None, 1, 64),
+        (32, 128, 512, 1, 64),
+        (79, 128, 512, 1, 64),
+        (256, 128, 512, 1, 64),
+        (4, 576, 640, 3, 69),
+        (4, 64, None, 3, 69),
+    ],
+)
+def test_h16_swapped_sparse_decode(
+    batch, topk, extra_topk, seq_q, page_size, mode, sink
+):
+    """H16 matches the reference across split, persistent and empty KV tasks."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("H16 swapped decode requires SM90")
+    raw = RawTestParam(
+        batch, 16, seq_q, 1, max(topk, 256), mode == "lengths", topk,
+        d_qk=512,
+        block_size=page_size,
+        extra_topk=extra_topk,
+        extra_s_k=extra_topk,
+        extra_block_size=64 if extra_topk else None,
+        have_topk_length=mode == "lengths",
+        have_extra_topk_length=mode == "lengths" and extra_topk is not None,
+        have_zero_seqlen_k=mode == "lengths",
+        is_all_indices_invalid=mode == "empty",
+        enable_attn_sink=sink,
+        num_runs=0,
+        seed=17,
+    )
+    previous_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        with torch.device("cuda"):
+            assert test_flash_mla(raw.to_test_param()).is_correct
+    finally:
+        torch.set_default_dtype(previous_dtype)
+
+
+def test_h16_denominator_with_increasing_logits():
+    """Local sums must rescale when later KV tiles raise the softmax maximum."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("H16 swapped decode requires SM90")
+    p = RawTestParam(
+        79, 16, 1, 1, 1024, False, 1024, d_qk=512, block_size=64,
+        enable_attn_sink=False, num_runs=0, seed=43,
+    ).to_test_param()
+    previous_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        with torch.device("cuda"), torch.inference_mode():
+            case = lib.generate_testcase_for_decode(p)
+            case.q.zero_()
+            case.q[..., 0] = 1
+            case.sm_scale = 1.0
+            scope = case.kv_scope
+            indices = scope.indices_in_kvcache.reshape(-1).long()
+            logits = torch.arange(1024, dtype=torch.float32) / 128 - 4
+            scope.blocked_k.view(-1, 512)[indices, 0] = logits.repeat(79).bfloat16()
+            scope.quant_and_dequant_()
+            metadata, _ = flash_mla.get_mla_metadata()
+            actual, lse = lib.run_flash_mla_decode(p, case, metadata, None)
+            expected, expected_lse = ref.ref_sparse_attn_decode(p, case)
+            assert kk.check_is_allclose(
+                "out", actual, expected, abs_tol=1e-3,
+                rel_tol=2.01 / 128, cos_diff_tol=5e-6,
+            )
+            assert kk.check_is_allclose(
+                "lse", lse, expected_lse, abs_tol=1e-6, rel_tol=8.01 / 65536,
+            )
+    finally:
+        torch.set_default_dtype(previous_dtype)
+
+
+@pytest.mark.parametrize("batch", [1, 79])
+def test_h16_padded_storage_with_graph(batch):
+    """Decode a H16 view of H64 storage without overwriting the other heads."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("H16 swapped decode requires SM90")
+    p = RawTestParam(
+        batch, 16, 1, 1, 256, False, 128, d_qk=512,
+        extra_s_k=1024, extra_topk=512, extra_block_size=64,
+        have_topk_length=True, have_extra_topk_length=True, seed=29,
+        num_runs=0,
+    ).to_test_param()
+    previous_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        with torch.device("cuda"), torch.inference_mode():
+            case = lib.generate_testcase_for_decode(p)
+            q_storage = torch.zeros((batch, 1, 64, 512))
+            q_storage[:, :, :16].copy_(case.q)
+            case.q = q_storage[:, :, :16]
+            out_storage = torch.full_like(q_storage, 23)
+            out = out_storage[:, :, :16]
+            metadata, _ = flash_mla.get_mla_metadata()
+            expected, expected_lse = lib.run_flash_mla_decode(p, case, metadata, None)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result, lse = lib.run_flash_mla_decode(p, case, metadata, None, out)
+            for _ in range(3):
+                out.zero_()
+                graph.replay()
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+            torch.testing.assert_close(lse, expected_lse, rtol=0, atol=0)
+            assert torch.all(out_storage[:, :, 16:] == 23)
+    finally:
+        torch.set_default_dtype(previous_dtype)
+
+
+@pytest.mark.parametrize("heads,dim,batch", [
+    (64, 512, 4), (64, 512, 79), (128, 512, 4), (128, 512, 79),
+    (64, 576, 4), (128, 576, 79),
+])
+def test_original_sparse_decode_regression(heads, dim, batch):
+    """Keep the existing SM90 head layouts correct alongside H16."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("SM90 regression")
+    p = RawTestParam(
+        batch, heads, 1, 1, 1024, True, 576, d_qk=dim,
+        have_topk_length=dim == 512, num_runs=0, seed=37,
+    ).to_test_param()
+    previous_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        with torch.device("cuda"):
+            assert test_flash_mla(p).is_correct
+    finally:
+        torch.set_default_dtype(previous_dtype)
 
 
 def main():
